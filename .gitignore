@@ -1,0 +1,43 @@
+
+# Secrets
+.env
+.env.*
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Private databases and captures
+*.db
+*.sqlite
+*.sqlite3
+*.pcap
+*.pcapng
+captures/
+pcaps/
+
+# Logs and generated files
+*.log
+logs/
+
+# Development backups
+backups/
+**/backups/
+
+# Generated installer archive (source folder is included)
+installer/NetworkHawk-Kali.zip
+
+# Private data
+*.db
+*.sqlite
+*.sqlite3
+*.pcap
+*.pcapng
+*.log
+.env
+.env.*

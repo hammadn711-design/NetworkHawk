@@ -1,0 +1,240 @@
+#!/usr/bin/python3
+import sys
+import json
+import ipaddress
+import subprocess
+
+TABLE = "networkhawk"
+
+SETS = {
+    4: "blocked_ipv4",
+    6: "blocked_ipv6"
+}
+
+CHAINS = {
+    "input": [
+        ("ip", "saddr", "@blocked_ipv4"),
+        ("ip6", "saddr", "@blocked_ipv6")
+    ],
+    "output": [
+        ("ip", "daddr", "@blocked_ipv4"),
+        ("ip6", "daddr", "@blocked_ipv6")
+    ],
+    "forward": [
+        ("ip", "saddr", "@blocked_ipv4"),
+        ("ip", "daddr", "@blocked_ipv4"),
+        ("ip6", "saddr", "@blocked_ipv6"),
+        ("ip6", "daddr", "@blocked_ipv6")
+    ]
+}
+
+def run(args, check=True):
+    return subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        check=check
+    )
+
+def nft(*args, check=True):
+    return run(["/usr/sbin/nft", *args], check)
+
+def exists(kind, name):
+    return nft("list", kind, "inet", TABLE, name, check=False).returncode == 0
+
+def initialize():
+    if not exists("table", TABLE):
+        nft("add", "table", "inet", TABLE)
+
+    for version, name in SETS.items():
+        if not exists("set", name):
+            nft(
+                "add", "set", "inet", TABLE, name,
+                "{", "type",
+                "ipv4_addr" if version == 4 else "ipv6_addr",
+                ";", "flags", "timeout", ";", "}"
+            )
+
+    for name in CHAINS:
+        if not exists("chain", name):
+            nft(
+                "add", "chain", "inet", TABLE, name,
+                "{", "type", "filter", "hook", name,
+                "priority", "-5", ";", "policy", "accept", ";", "}"
+            )
+
+        current = nft("list", "chain", "inet", TABLE, name).stdout
+
+        for rule in CHAINS[name]:
+            expression = " ".join(rule) + " drop"
+            if expression not in current:
+                nft(
+                    "add", "rule", "inet", TABLE, name,
+                    *rule, "drop"
+                )
+                current += expression
+
+    print("NetworkHawk firewall initialized.")
+    print("Host filtering: enabled.")
+    print("Gateway filtering: installed, forwarding remains unchanged.")
+    print("Default policies: ACCEPT; explicit blocked traffic is dropped.")
+
+def protected_networks():
+    protected = []
+
+    result = run(["/usr/sbin/ip", "-j", "address", "show"])
+
+    for interface in json.loads(result.stdout):
+        for item in interface.get("addr_info", []):
+            try:
+                address = ipaddress.ip_address(item["local"])
+                network = ipaddress.ip_network(
+                    f"{item['local']}/{item['prefixlen']}",
+                    strict=False
+                )
+                protected.append(address)
+                protected.append(network)
+            except (ValueError, KeyError):
+                continue
+
+    for family in ("-4", "-6"):
+        result = run(
+            ["/usr/sbin/ip", family, "-j", "route", "show", "default"]
+        )
+        for route in json.loads(result.stdout):
+            gateway = route.get("gateway")
+            if gateway:
+                protected.append(ipaddress.ip_address(gateway))
+
+    return protected
+
+def validate_address(value):
+    address = ipaddress.ip_address(value)
+
+    if address.is_loopback or address.is_link_local:
+        raise ValueError("Loopback and link-local addresses are protected.")
+
+    if address.is_multicast or address.is_unspecified or address.is_reserved:
+        raise ValueError("Special-purpose addresses cannot be blocked.")
+
+    for item in protected_networks():
+        if address.version != item.version:
+            continue
+
+        if address == item or (
+            isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+            and address in item
+        ):
+            raise ValueError(
+                f"Protected local address/network: {item}"
+            )
+
+    return address
+
+def list_blocks():
+    for name in SETS.values():
+        print(f"\n--- {name} ---")
+        result = nft("list", "set", "inet", TABLE, name, check=False)
+        print(result.stdout if result.returncode == 0 else "Not initialized")
+
+def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "init":
+        initialize()
+        return
+
+    if len(sys.argv) == 2 and sys.argv[1] == "status":
+        result = nft("list", "table", "inet", TABLE, check=False)
+        if result.returncode:
+            print("NetworkHawk firewall is not initialized.")
+        else:
+            print(result.stdout)
+        return
+
+    if len(sys.argv) == 2 and sys.argv[1] == "list":
+        list_blocks()
+        return
+
+    if len(sys.argv) == 4 and sys.argv[1] == "block":
+        address = validate_address(sys.argv[2])
+        duration = sys.argv[3]
+
+        durations = {
+            "300": "5m",
+            "3600": "1h",
+            "86400": "1d"
+        }
+
+        if duration not in durations:
+            raise ValueError("Allowed durations: 300, 3600, 86400 seconds.")
+
+        initialize()
+
+        name = SETS[address.version]
+
+        nft(
+            "delete", "element", "inet", TABLE, name,
+            "{", str(address), "}", check=False
+        )
+
+        nft(
+            "add", "element", "inet", TABLE, name,
+            "{", str(address), "timeout", durations[duration], "}"
+        )
+
+        print(f"BLOCKED {address} for {durations[duration]}")
+        return
+
+    if len(sys.argv) == 4 and sys.argv[1] == "restore":
+        address = validate_address(sys.argv[2])
+
+        try:
+            seconds = int(sys.argv[3])
+        except ValueError:
+            raise ValueError("Restore duration must be an integer.")
+
+        if not 1 <= seconds <= 86400:
+            raise ValueError("Restore duration must be between 1 and 86400 seconds.")
+
+        initialize()
+        name = SETS[address.version]
+
+        nft(
+            "delete", "element", "inet", TABLE, name,
+            "{", str(address), "}", check=False
+        )
+
+        nft(
+            "add", "element", "inet", TABLE, name,
+            "{", str(address), "timeout", f"{seconds}s", "}"
+        )
+
+        print(f"RESTORED {address} for {seconds} seconds")
+        return
+
+    if len(sys.argv) == 3 and sys.argv[1] == "unblock":
+        address = ipaddress.ip_address(sys.argv[2])
+        name = SETS[address.version]
+
+        result = nft(
+            "delete", "element", "inet", TABLE, name,
+            "{", str(address), "}", check=False
+        )
+
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or "Address not blocked.")
+
+        print(f"UNBLOCKED {address}")
+        return
+
+    raise ValueError(
+        "Allowed: init, status, list, block IP DURATION, restore IP SECONDS, unblock IP"
+    )
+
+if __name__ == "__main__":
+    if __import__("os").geteuid() != 0:
+        sys.exit("Must run through restricted sudo.")
+
+    try:
+        main()
+    except Exception as error:
+        sys.exit(f"Firewall error: {error}")
